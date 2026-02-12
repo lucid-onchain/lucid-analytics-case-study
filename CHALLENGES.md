@@ -1,6 +1,6 @@
 # Production Challenges: A Deep-Dive
 
-**Six real incidents from building and operating a high-volume analytics platform**
+**Seven real incidents from building and operating a high-volume analytics platform**
 
 These are post-mortems from a live system that processes 65M+ on-chain events from an EVM-compatible blockchain. The platform ingests ~900 events per minute, computes entity-level performance metrics using FIFO cost-basis accounting, and ranks addresses by historical returns. It was built and operated by a solo developer, running on Supabase (PostgreSQL + Edge Functions) with a React frontend deployed on Vercel.
 
@@ -112,8 +112,30 @@ For common tokens where transaction sizes were modest, the total value and the p
 
 ---
 
+### Challenge 7: Schema as Interface — When AI Becomes a First-Class System Actor
+
+**Symptom:** Claude Code, operating through the Supabase MCP, consistently composed queries with incorrect column names, wrong join conditions, and misunderstood table relationships. Queries that should have worked on the first attempt required multiple correction cycles. The AI had access to the full database but could not navigate it reliably.
+
+**Investigation:** The errors were not random. They clustered around tables with inconsistent naming conventions: one table used `address` as the primary identifier, another used `entity_address` for the same concept. One table stored USD values in `txn_usd`, another in `price_usd` (which, per Challenge 6, did not actually contain a price). Join columns between related tables had different names. Column purposes were undocumented — you had to know the system's history to know what `amount_native` meant versus `volume_acquired` versus `total_returns_native`.
+
+For a human developer who built the system incrementally, these inconsistencies were manageable — the naming history lived in memory. For an AI navigating the schema through metadata queries, every inconsistency was a potential wrong turn. Claude Code would query `information_schema`, find a column called `price_usd`, and reasonably assume it contained a per-unit price. It did not. That assumption produced silently incorrect analysis.
+
+**Root Cause:** The schema was designed for a single developer working through a dashboard. It was never designed as an interface that an external actor would navigate programmatically. Column names reflected the moment they were created, not a consistent system-wide convention. Table relationships were implicit (enforced in application logic) rather than explicit (enforced in foreign keys or documented in comments). The schema was a historical artifact, not an API contract.
+
+When Claude Code began interacting with the database through MCP — running analytical queries, checking pipeline health, debugging production issues — the schema became the primary interface between human intent and AI capability. Every ambiguous column name, every inconsistent naming pattern, every undocumented relationship became a source of friction that slowed analysis and introduced errors.
+
+**Fix:** The remediation was incremental but systematic. Column names were standardized across related tables so that the same concept used the same name everywhere. Ambiguous columns were renamed to describe their contents, not their intended use (Challenge 6 was the forcing function for this). Column comments were added to all price-related, volume-related, and identifier columns documenting exactly what each one stores. The documentation that Claude Code used for context (the system guide, the function map) was updated to include explicit column-level definitions.
+
+The result was measurable: analytical sessions that previously required 3-4 self-correction cycles (query → schema inspection → corrected query) dropped to 0-1 corrections after the naming standardization. The schema became navigable.
+
+**Lesson:** When AI is a first-class actor in your system — not just generating code but querying, analyzing, and reasoning about live data — schema design becomes an interface contract. Inconsistent naming is not just technical debt. It is an API that returns misleading responses. Column names, table relationships, and data semantics must be explicit enough that an actor with no institutional memory can navigate the system correctly on the first attempt. If a human would need tribal knowledge to understand what a column contains, an AI will get it wrong — silently, confidently, and at scale.
+
+---
+
 ### Closing
 
-These six incidents share a common thread: the hardest problems in a production data system are not the ones that throw errors. They are the ones that silently produce wrong results — plausible numbers, clean API responses, calculations that run to completion on incomplete or misinterpreted data.
+These seven incidents share a common thread: the hardest problems in a production data system are not the ones that throw errors. They are the ones that silently produce wrong results — plausible numbers, clean API responses, calculations that run to completion on incomplete or misinterpreted data.
 
 Each required a combination of systematic debugging (tracing data flow across multiple system layers, comparing outputs at each stage) and domain intuition (recognizing when a number "feels wrong" for reasons that are difficult to formalize). Claude Code was instrumental in the systematic work — tracing column references across 47 call sites, understanding cross-layer dependencies between Edge Functions and PostgreSQL, proposing fixes that accounted for downstream ripple effects. The domain intuition — knowing that a high-activity entity should not have mediocre metrics, or that a $50,000 per-unit price for an obscure asset is implausible — had to be developed the hard way.
+
+Challenge 7 represents a different category from the first six. It is not a bug or an incident — it is a design insight that emerged from operating the system with an AI collaborator. When AI moves from generating code to querying and reasoning about live systems, the schema stops being an internal implementation detail and becomes a public interface. That realization changed how I think about database design.

@@ -1,4 +1,4 @@
-# Building a Production Analytics Platform as a Solo Developer with Claude Code
+# Building a Production Analytics Platform as a Solo Developer with Claude Code and Supabase
 
 *One person, no prior coding experience, five months, and a live system processing 65 million events.*
 
@@ -8,9 +8,14 @@
 
 This is a case study about building a production-grade data analytics platform that processes 65M+ on-chain events from an EVM-compatible Layer-1 blockchain. The system ingests events in real time (~900/minute), reconciles 2.5 years of historical data, computes per-entity performance metrics using FIFO cost-basis accounting, and classifies behavioral patterns across 326,000+ entities.
 
-It was built by a solo developer with no prior coding experience, a full-time job, and a family -- using Claude Code as an agentic engineering partner. Development spanned roughly five months (September 2025 through February 2026). The platform is live in production with subscription-based access and paying users.
+It was built by a solo developer with no prior coding experience, a full-time job, and a family -- using Claude Code as an agentic engineering partner. Development spanned roughly five months (September 2025 through February 2026). The platform is live in production with subscription-based access control.
 
 This document describes the architecture, the role Claude Code played in building it, what worked, what broke, and what the numbers actually look like.
+
+**Who this is for:**
+- Solo developers building data-heavy systems
+- Teams evaluating agentic development workflows
+- Platform engineers designing AI-first schemas
 
 ---
 
@@ -47,6 +52,46 @@ The case study focuses on Claude Code's role, but the platform it runs on deserv
 **The Supabase MCP.** The Model Context Protocol integration allows Claude Code to interact with the Supabase database directly -- inspecting schemas, running queries, checking table statistics, reviewing function definitions -- without me copying and pasting between tools. When debugging a metrics discrepancy, Claude Code can query the actual production data, trace values through function calls, and propose fixes informed by real state rather than assumptions. This closed the loop between "understanding the system" and "changing the system" in a way that dramatically reduced the feedback cycle.
 
 **Cost.** The entire backend -- database, Edge Functions, authentication, cron jobs, real-time subscriptions -- runs on Supabase's Pro plan. Combined with Claude Code, the total monthly infrastructure cost during development was approximately $200. For a system processing 65M+ events with 44 table partitions and 95+ functions, that cost-to-capability ratio would have been unthinkable on traditional cloud infrastructure.
+
+---
+
+## The Supabase MCP in Practice
+
+The Model Context Protocol integration deserves its own section because it changed the nature of the work. The earlier section describes what Supabase provides as a platform. This section describes what happens when Claude Code can interact with that platform directly — querying live data, navigating schemas, and composing analysis in real time.
+
+### The Closed Loop
+
+Without MCP, the workflow for investigating a data issue was: I describe the problem → Claude Code suggests a query → I copy it to the Supabase dashboard → I run it → I paste the results back → Claude Code interprets them → we iterate. Each round trip took minutes. Complex investigations required dozens of cycles.
+
+With MCP, Claude Code reads the schema, composes queries, executes them against the production database, interprets the results, and refines the analysis — all within a single conversation. I ask questions in plain language. Claude Code translates them into SQL, handles the iteration internally, and returns structured findings. When a query fails (wrong column name, missing join), it queries `information_schema` to self-correct and retries without my intervention.
+
+This is not automation. I am present for every step. I ask the questions, I evaluate whether the answers make sense, I redirect when the analysis goes off track. But the mechanical overhead — the copy-paste cycle, the context switching between tools, the time spent remembering column names — is eliminated. What remains is the analytical thinking.
+
+### What This Looks Like in Practice
+
+A concrete example. I asked Claude Code to assess three days of activity patterns across the platform — specifically, whether any assets showed unusual behavior worth investigating. Starting from that single question, and with no pre-built queries or saved reports, the following happened in a single session:
+
+1. **Schema navigation.** Claude Code queried `information_schema` to confirm table structures and column names. Initial queries used incorrect column names (the entity table uses `address`, not `entity_address`). When the queries failed, Claude Code inspected the schema, corrected the column references, and re-executed — three self-correction cycles with no manual copy-paste required.
+
+2. **Parallel multi-table analysis.** Six analytical queries ran in parallel, each joining across multiple tables: the event store (65M+ records), entity profiles (326K records), behavioral classifications, and daily performance summaries.
+
+3. **Anomaly detection.** Volume comparisons against 30-day baselines identified assets with activity spikes. The analysis then cross-referenced those assets against entity tier classifications to determine whether high-performing entities were involved — or whether the activity was driven by new, unproven addresses.
+
+4. **Temporal clustering.** A query designed during the session (not pre-built) identified groups of addresses executing transactions on the same assets within 5-minute windows. One cluster showed 11 addresses with 138 co-occurring transactions at consistent 2-minute intervals — a coordination pattern invisible in aggregate data.
+
+5. **Behavioral cross-referencing.** For each address involved in the anomalies, Claude Code pulled behavioral profiles (activity style, momentum patterns, historical performance) from the classification tables to assess credibility.
+
+6. **Structured synthesis.** The raw query results were synthesized into a structured report: anomaly rankings, behavioral pattern summaries, and confidence annotations based on convergence across multiple analytical dimensions.
+
+The entire sequence — from a one-sentence question to a multi-dimensional anomaly report — took approximately ten minutes. The analysis required no pre-built dashboards, no saved queries, and no prior familiarity with the specific tables involved. Claude Code navigated the schema, composed the queries, and synthesized the results. I asked the questions and evaluated whether the findings were plausible.
+
+### Why This Matters for Solo Development
+
+For a solo developer, this capability changes the economics of analysis. Traditional analytics platforms require either pre-built dashboards (which only answer anticipated questions) or a data team that can compose ad-hoc queries (which requires headcount). MCP creates a third option: an AI collaborator that can navigate your schema and compose analytical queries on demand, guided by human questions.
+
+The same capability applies to system monitoring. During the same session, Claude Code checked pipeline health — queue depths, cron job execution times, scan cursor positions, active database processes — by querying system tables directly. When a scheduled job appeared to have timed out, Claude Code traced the issue through `pg_stat_activity` and `cron.job_run_details` to confirm the root cause, then proposed a fix. That diagnostic workflow — from symptom to root cause to proposed remediation — happened within the conversation, against live production data.
+
+The database is not a black box that the AI writes code against. With MCP, it is an interactive system that the AI can query, understand, and reason about in real time. That distinction is the difference between code generation and system-level collaboration.
 
 ---
 
@@ -206,6 +251,30 @@ The entity detail view combines lifetime performance, period-only metrics, behav
 
 ---
 
+## Real-Time Behavioral Alert Engine
+
+Beyond analytics dashboards, the platform includes a real-time event processing system that monitors the trade stream and evaluates incoming activity against user-defined behavioral rules. This was a distinct engineering challenge from the analytics pipeline — it required low-latency evaluation, reliability guarantees, and noise control at scale.
+
+The architecture follows a **trigger → queue → asynchronous evaluation → delivery** model:
+
+1. **Partition-aware triggers.** A database trigger monitors qualifying trades across 44 monthly partitions and inserts evaluation events into a dedicated queue — without coupling to the ingestion pipeline's performance.
+2. **Rule evaluation.** Background workers evaluate each event against user-configured rules: watchlist membership, entity tier thresholds, minimum trade size, side filters, and liquidity floor requirements.
+3. **Behavioral enrichment.** Qualifying alerts are enriched at evaluation time with composite scores (current skill rating, long-term consistency rating, behavioral verdict classification) drawn from the analytics pipeline's output.
+4. **Consensus and divergence detection.** Cross-entity patterns — multiple high-performing entities acquiring the same asset within a time window, or net skilled sell volume exceeding a threshold — are detected through aggregation queries during evaluation.
+5. **Delivery orchestration.** A separate delivery layer handles deduplication (keyed to prevent alert spam across overlapping rules), atomic daily rate caps, exponential retry with backoff, and stale alert expiry. Alerts that age past a configurable window are discarded rather than delivered late.
+
+Key reliability properties:
+
+- **Decoupled from ingestion.** The alert trigger is fire-and-forget — trade processing latency is unaffected by alert evaluation complexity.
+- **Idempotent delivery.** Deduplication keys prevent duplicate alerts from scanner restarts or overlapping evaluation cycles.
+- **Graceful degradation.** Rate caps, retry limits, and expiry logic ensure the system fails quietly rather than flooding users during high-activity periods.
+
+The system also includes hooks for outcome tracking: alert payloads carry entry price data, establishing the foundation for measuring whether alerts generated by different behavioral profiles lead to different outcomes over time.
+
+Claude Code was used extensively in designing the partition-safe trigger logic, implementing the multi-stage evaluation pipeline, hardening the retry and rate-limiting mechanics, and testing concurrency edge cases across the queue-based architecture.
+
+---
+
 ## Why Claude Code Was Critical
 
 This section is the reason this case study exists. The platform could not have been built by a solo developer without prior coding experience using chat-based AI assistance. Claude Code's agentic capabilities -- persistent codebase context, multi-file reasoning, and human-in-the-loop workflows -- were the differentiating factors.
@@ -224,7 +293,7 @@ This cross-layer reasoning was especially important for debugging. When a metric
 
 ### Human-in-the-Loop Safety
 
-This is a production system with live data and paying subscribers. Every migration on a 65M+ row database, every schema change, every Edge Function deployment required human review. Claude Code proposed; I validated. The system guide includes explicit tables specifying which operations require approval (any DELETE, UPDATE on 100+ rows, ALTER TABLE, Edge Function deployments) and which are safe without it (SELECT queries, schema inspection, adding nullable columns).
+This is a production system with live data. Every migration on a 65M+ row database, every schema change, every Edge Function deployment required human review. Claude Code proposed; I validated. The system guide includes explicit tables specifying which operations require approval (any DELETE, UPDATE on 100+ rows, ALTER TABLE, Edge Function deployments) and which are safe without it (SELECT queries, schema inspection, adding nullable columns).
 
 This discipline prevented data loss. It also created a natural pace: changes were deliberate, not impulsive. My role shifted from "writing code" to "reviewing proposals and validating outcomes" -- a fundamentally different skill that proved more learnable than programming itself.
 
@@ -261,6 +330,10 @@ Claude Code was not autocomplete. It was a collaborator that could reason across
 | Development timeline | ~5 months |
 | Team size | 1 |
 | Prior coding experience | None |
+| **MCP-Enabled Analysis** | |
+| Tables cross-referenced in a single analytical session | 4 (events, entities, behavioral metrics, daily summaries) |
+| Schema self-corrections per session (query → inspect → retry) | 2-4 (trending toward 0-1 after naming standardization) |
+| Time from question to structured multi-dimensional report | ~10 minutes |
 
 These are not vanity metrics. Each number represents a system constraint that shaped architectural decisions. The 65M row count drove the partitioning strategy. The 326K entity count made queue-based processing mandatory. The 25+ scheduled jobs required careful sequencing to avoid dependency violations. The 5 methodology versions reflect the iterative reality of getting financial calculations correct -- each version fixed an edge case the previous one missed.
 
@@ -272,7 +345,7 @@ These are not vanity metrics. Each number represents a system constraint that sh
 
 **Documentation as interface.** The system guide, architecture docs, function map, and behavioral system specification served dual purpose: they gave Claude Code the context it needed to reason about changes, and they gave me a reference for a system too large to hold in memory. The documentation was not overhead -- it was the mechanism that made agentic development possible at this scale.
 
-**Propose-review-deploy workflow.** Every database migration on the live system followed a strict pattern: Claude Code proposed the SQL, explained what it would change, provided rollback SQL, and waited for explicit approval. This discipline prevented data loss on a system with paying subscribers. It also created a natural audit trail of every structural change.
+**Propose-review-deploy workflow.** Every database migration on the live system followed a strict pattern: Claude Code proposed the SQL, explained what it would change, provided rollback SQL, and waited for explicit approval. This discipline prevented data loss on a live production system. It also created a natural audit trail of every structural change.
 
 **Versioning protected functions.** Critical pipeline functions were never modified in-place. The FIFO calculator went from v2 to v3. The period-only metrics went through five versions. Each version could be tested alongside the previous one before cutover. This meant no running pipeline was ever broken by an in-progress change.
 
@@ -302,8 +375,9 @@ Building a production analytics system on live blockchain data produced a set of
 - **65M-row migration with near-zero downtime** -- staging table pattern to buffer real-time writes during a multi-day historical backfill into a partitioned table structure.
 - **Cost-basis methodology evolution** -- five versions over five months. Proportional cost basis for partial sells, route consolidation for multi-step operations, period-only attribution that excludes legacy positions.
 - **Semantic naming debt** -- a single misnamed column that created a system-wide magnitude error in financial calculations.
+- **Schema as interface** -- when AI becomes a first-class system actor through MCP, inconsistent column naming and undocumented table relationships become an unreliable API. Schema design had to evolve from internal artifact to interface contract.
 
-These were not theoretical problems -- they were production incidents on a live system with real data, each requiring careful diagnosis and disciplined remediation.
+These were not theoretical problems -- they were production incidents and design insights from a live system with real data, each requiring careful diagnosis and disciplined remediation.
 
 Read the full deep-dive: [CHALLENGES.md](./CHALLENGES.md)
 
@@ -311,7 +385,7 @@ Read the full deep-dive: [CHALLENGES.md](./CHALLENGES.md)
 
 ## Closing
 
-This project demonstrates what becomes possible when agentic development tooling meets real-world constraints. A solo developer with no prior coding experience built and maintains a production analytics platform that processes 65M+ events, runs 25+ sequenced daily jobs, serves paying subscribers, and has not lost data.
+This project demonstrates what becomes possible when agentic development tooling meets real-world constraints. A solo developer with no prior coding experience built and maintains a production analytics platform that processes 65M+ events, runs 25+ sequenced daily jobs, and has not lost data.
 
 The takeaway is not that AI writes code for you. It is that agentic tooling compresses the feedback loop between "I need to understand how this system works" and "I have a working change ready for review." For a solo developer, that compression is the difference between a project that stalls at complexity and one that ships.
 
